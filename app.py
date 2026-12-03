@@ -1,0 +1,591 @@
+import re
+import io
+import pandas as pd
+import streamlit as st
+import plotly.graph_objects as go
+
+st.set_page_config(
+    page_title="Container Laadplanner",
+    page_icon="📦",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+MAX_UPLOAD_MB = 25
+TOEGESTANE_EXTENSIES = {"xlsx", "xls", "ods"}
+
+
+def veilige_bestandsnaam(tekst: str) -> str:
+    """Maak een veilige naam voor het gedownloade laadplan."""
+    schoon = re.sub(r"[^A-Za-z0-9._-]+", "_", str(tekst).strip())
+    return schoon.strip("._") or "onbekend"
+
+
+def valideer_upload(uploaded_file) -> None:
+    """Controleer type en grootte voordat het bestand wordt ingelezen."""
+    extensie = uploaded_file.name.rsplit(".", 1)[-1].lower() if "." in uploaded_file.name else ""
+    if extensie not in TOEGESTANE_EXTENSIES:
+        raise ValueError("Gebruik een Excel-bestand van het type .xlsx, .xls of .ods.")
+    if uploaded_file.size > MAX_UPLOAD_MB * 1024 * 1024:
+        raise ValueError(f"Het bestand is groter dan {MAX_UPLOAD_MB} MB.")
+
+CONTAINERS = {
+    "20ft Standaard": {"L": 590, "B": 235, "H": 239, "max_gewicht": 28200},
+    "40ft Standaard": {"L": 1203, "B": 235, "H": 239, "max_gewicht": 26700},
+    "40ft High Cube": {"L": 1203, "B": 235, "H": 269, "max_gewicht": 26500},
+    "Vrachtwagen (13,6m Oplegger)": {"L": 1360, "B": 245, "H": 270, "max_gewicht": 24000},
+    "Bakwagen (7,2m)": {"L": 720, "B": 245, "H": 240, "max_gewicht": 10000},
+}
+
+KLEUREN = {
+    "IBC": "#3B82F6",
+    "Pallet 4 drums": "#10B981",
+    "Pallet 6 drums": "#059669",
+    "Pallet 34 cans": "#F59E0B",
+    "Pallet 51 cans": "#D97706",
+    "Overige pallet": "#8B5CF6",
+}
+
+def bepaal_ladingtype(product_tekst: str) -> str:
+    tekst = str(product_tekst).strip().lower()
+    match = re.match(r"^(\d+)\s*x\s*", tekst)
+    if match:
+        aantal = int(match.group(1))
+        if aantal == 1:
+            return "IBC"
+        elif aantal == 4:
+            return "Pallet 4 drums"
+        elif aantal == 6:
+            return "Pallet 6 drums"
+        elif aantal == 34:
+            return "Pallet 34 cans"
+        elif aantal == 51:
+            return "Pallet 51 cans"
+    return "Overige pallet"
+
+
+def parse_afmetingen(dim_tekst: str):
+    match = re.search(r"(\d+(?:[.,]\d+)?)\s*x\s*(\d+(?:[.,]\d+)?)\s*x\s*(\d+(?:[.,]\d+)?)", str(dim_tekst).lower())
+    if not match:
+        return None
+    l = float(match.group(1).replace(",", "."))
+    b = float(match.group(2).replace(",", "."))
+    h = float(match.group(3).replace(",", "."))
+    if max(l, b, h) > 500:
+        l, b, h = l / 10, b / 10, h / 10
+    return l, b, h
+
+def lees_excel(uploaded_file):
+    raw = pd.read_excel(uploaded_file, sheet_name=0, header=None)
+    if raw.shape[0] < 6 or raw.shape[1] < 7:
+        raise ValueError(
+            "De paklijst heeft niet de verwachte indeling: minimaal 6 rijen en 7 kolommen zijn nodig."
+        )
+    order_nr = str(raw.iloc[1, 0]).strip() if len(raw) > 1 and pd.notna(raw.iloc[1, 0]) else "Onbekend"
+    klant = str(raw.iloc[1, 2]).strip() if len(raw) > 1 and pd.notna(raw.iloc[1, 2]) else "Onbekend"
+
+    items = []
+    for idx in range(5, len(raw)):
+        pallet_nr = raw.iloc[idx, 0]
+        product = raw.iloc[idx, 1]
+        dim = raw.iloc[idx, 3]
+        gross = raw.iloc[idx, 6]
+
+        if pd.isna(pallet_nr) or pd.isna(product) or pd.isna(dim):
+            continue
+
+        afm = parse_afmetingen(dim)
+        if not afm:
+            continue
+
+        try:
+            gewicht_val = float(str(gross).replace(",", ".")) if pd.notna(gross) else 0.0
+        except ValueError:
+            gewicht_val = 0.0
+
+        l, b, h = afm
+        items.append({
+            "pallet_nr": str(pallet_nr).strip(),
+            "product": str(product).strip(),
+            "type": bepaal_ladingtype(product),
+            "L": l,
+            "B": b,
+            "H": h,
+            "gewicht": gewicht_val,
+        })
+    return order_nr, klant, pd.DataFrame(items)
+
+
+def mag_op_elkaar(onder: dict, boven: dict, max_h: float, speling_h: float) -> bool:
+    if onder["H"] + boven["H"] + speling_h > max_h:
+        return False
+
+    t_onder = onder["type"]
+    t_boven = boven["type"]
+
+    past_grondvlak = (
+        (boven["L"] <= onder["L"] and boven["B"] <= onder["B"]) or
+        (boven["B"] <= onder["L"] and boven["L"] <= onder["B"])
+    )
+
+    if t_onder == "IBC":
+        if t_boven in ["IBC", "Pallet 4 drums", "Pallet 6 drums", "Pallet 34 cans"]:
+            return True
+        if t_boven == "Overige pallet":
+            return past_grondvlak and boven["gewicht"] <= onder["gewicht"]
+    elif t_onder == "Pallet 51 cans":
+        return t_boven == "Pallet 34 cans"
+    elif t_onder == "Pallet 4 drums":
+        if t_boven in ["Pallet 4 drums", "Pallet 34 cans"]:
+            return True
+        if t_boven == "Overige pallet":
+            return past_grondvlak and boven["gewicht"] <= onder["gewicht"]
+    elif t_onder == "Pallet 6 drums":
+        if t_boven in ["Pallet 6 drums", "Pallet 34 cans"]:
+            return True
+        if t_boven == "Overige pallet":
+            return past_grondvlak and boven["gewicht"] <= onder["gewicht"]
+    return False
+
+def bouw_stapels(df: pd.DataFrame, max_h: float, speling_h: float, niet_stapelen: bool = False):
+    records = df.to_dict("records")
+    prio_onder = {"IBC": 1, "Pallet 51 cans": 2, "Pallet 4 drums": 3, "Pallet 6 drums": 4, "Pallet 34 cans": 5, "Overige pallet": 6}
+    records.sort(key=lambda x: (prio_onder.get(x["type"], 9), -x["gewicht"]))
+
+    gebruikt = set()
+    stapels = []
+
+    for i in range(len(records)):
+        if i in gebruikt:
+            continue
+        onder = records[i]
+        gebruikt.add(i)
+        gekoppelde_boven = None
+
+        if not niet_stapelen:
+            kandidaten = [
+                j for j in range(len(records))
+                if j not in gebruikt and mag_op_elkaar(onder, records[j], max_h, speling_h)
+            ]
+            if onder["type"] == "IBC":
+                kandidaten.sort(key=lambda j: (0 if records[j]["type"] == "IBC" else 1, -records[j]["gewicht"]))
+            else:
+                kandidaten.sort(key=lambda j: (0 if records[j]["type"] in ["Pallet 34 cans", "Overige pallet"] else 1, -records[j]["gewicht"]))
+
+            if kandidaten:
+                j = kandidaten[0]
+                gekoppelde_boven = records[j]
+                gebruikt.add(j)
+
+        stapel_l = max(onder["L"], gekoppelde_boven["L"]) if gekoppelde_boven else onder["L"]
+        stapel_b = max(onder["B"], gekoppelde_boven["B"]) if gekoppelde_boven else onder["B"]
+        is_dubbel_ibc = (onder["type"] == "IBC" and gekoppelde_boven is not None and gekoppelde_boven["type"] == "IBC")
+
+        stapels.append({
+            "onder": onder,
+            "boven": gekoppelde_boven,
+            "L": stapel_l,
+            "B": stapel_b,
+            "H": onder["H"] + (gekoppelde_boven["H"] if gekoppelde_boven else 0),
+            "gewicht": onder["gewicht"] + (gekoppelde_boven["gewicht"] if gekoppelde_boven else 0),
+            "is_dubbel_ibc": is_dubbel_ibc,
+            "label": f"#{onder['pallet_nr']} ({onder['type']})" + (f" + #{gekoppelde_boven['pallet_nr']} ({gekoppelde_boven['type']})" if gekoppelde_boven else " (1 hoog)")
+        })
+
+    return stapels
+
+
+def zoek_vrije_plek(vrije_ruimtes: list, req_l: float, req_b: float, voorkeur_midden: float = None):
+    best_idx = None
+    best_optie = None
+    best_score = float("inf")
+
+    for idx, (rx, ry, rw, rd) in enumerate(vrije_ruimtes):
+        for (l, b, gedraaid) in [(req_l, req_b, False), (req_b, req_l, True)]:
+            if l <= rw and b <= rd:
+                rest = (rw * rd) - (l * b)
+                if voorkeur_midden is not None:
+                    # Afstand van het midden van de pallet tot het midden van de container
+                    afstand_midden = abs((rx + l / 2) - voorkeur_midden)
+                    score = afstand_midden * 1000 + rest
+                else:
+                    score = rx * 1000 + rest
+
+                if score < best_score:
+                    best_score = score
+                    best_idx = idx
+                    best_optie = (rx, ry, l, b, gedraaid)
+
+    if best_idx is not None:
+        rx, ry, rw, rd = vrije_ruimtes.pop(best_idx)
+        _, _, l, b, _ = best_optie
+        if rw - l > 0:
+            vrije_ruimtes.append((rx + l, ry, rw - l, rd))
+        if rd - b > 0:
+            vrije_ruimtes.append((rx, ry + b, l, rd - b))
+        return best_optie
+    return None
+
+def laad_containers(stapels: list, cont_spec: dict, speling_xy: float):
+    is_oplegger = (cont_spec["L"] >= 1300)
+
+    if is_oplegger:
+        # Zet 2 IBC's (of zwaarste pallets) vooraan om in het midden achter elkaar te plaatsen
+        ibcs = [s for s in stapels if s["onder"]["type"] == "IBC"]
+        overig = [s for s in stapels if s["onder"]["type"] != "IBC"]
+        ibcs.sort(key=lambda s: -s["gewicht"])
+        overig.sort(key=lambda s: -(s["L"] * s["B"]))
+
+        kop_pallets = ibcs[:2]
+        rest_pallets = ibcs[2:] + overig
+        geordende_stapels = kop_pallets + rest_pallets
+    else:
+        # Voor zeecontainers: midden-indeling met gestapelde IBC's in het midden
+        midden_stapels = [s for s in stapels if s.get("is_dubbel_ibc")]
+        overige_stapels = [s for s in stapels if not s.get("is_dubbel_ibc")]
+        midden_stapels.sort(key=lambda s: -s["gewicht"])
+        overige_stapels.sort(key=lambda s: -(s["L"] * s["B"]))
+        helft = len(overige_stapels) // 2
+        geordende_stapels = overige_stapels[:helft] + midden_stapels + overige_stapels[helft:]
+
+    containers = []
+
+    def nieuwe_container(nr):
+        return {
+            "nr": nr,
+            "items": [],
+            "totaal_gewicht": 0.0,
+            "rij_teller": 0,
+            "x_links": 0.0,
+            "x_rechts": 0.0,
+            "kop_geplaatst": 0,
+        }
+
+    for stapel in geordende_stapels:
+        geplaatst = False
+        L_met_speling = stapel["L"] + speling_xy
+        B_met_speling = stapel["B"] + speling_xy
+        langste = max(L_met_speling, B_met_speling)
+        kortste = min(L_met_speling, B_met_speling)
+
+        for cont in containers:
+            if cont["totaal_gewicht"] + stapel["gewicht"] > cont_spec["max_gewicht"]:
+                continue
+
+            # Specifieke regel voor oplegger: eerst 2 pallets in de lengte in het midden voorin
+            if is_oplegger and cont["kop_geplaatst"] < 2:
+                x_pos = cont["x_links"]
+                if x_pos + langste <= cont_spec["L"]:
+                    p_l, p_b = langste, kortste
+                    y_pos = (cont_spec["B"] - (p_b - speling_xy)) / 2
+                    gedraaid = (p_l != L_met_speling)
+                    cont["items"].append({
+                        **stapel,
+                        "x": x_pos,
+                        "y": y_pos,
+                        "placed_L": p_l - speling_xy,
+                        "placed_B": p_b - speling_xy,
+                        "gedraaid": gedraaid
+                    })
+                    cont["x_links"] += p_l
+                    cont["x_rechts"] = cont["x_links"]
+                    cont["kop_geplaatst"] += 1
+                    cont["totaal_gewicht"] += stapel["gewicht"]
+                    geplaatst = True
+                    break
+
+                          # Standaard om-en-om-patroon (met automatische kwartslag-draai bij de achterdeuren)
+            if langste + kortste <= cont_spec["B"]:
+                voorkeur_links = (cont["rij_teller"] % 2 == 0)
+                kanten_volgorde = [True, False] if voorkeur_links else [False, True]
+
+                for is_linker_kant in kanten_volgorde:
+                    rij_nr = cont["rij_teller"] // 2
+                    if rij_nr % 2 == 0:
+                        norm_l, norm_b = (langste, kortste) if is_linker_kant else (kortste, langste)
+                    else:
+                        norm_l, norm_b = (kortste, langste) if is_linker_kant else (langste, kortste)
+
+                    x_pos = cont["x_links"] if is_linker_kant else cont["x_rechts"]
+
+                    # Probeer eerst de normale om-en-om oriëntatie, daarna gedraaid (kortste zijde in de lengte)
+                    for (p_l, p_b) in [(norm_l, norm_b), (kortste, langste)]:
+                        y_pos = 0.0 if is_linker_kant else (cont_spec["B"] - (p_b - speling_xy))
+                        if x_pos + (p_l - speling_xy) <= cont_spec["L"]:
+                            gedraaid = (p_l != L_met_speling)
+                            cont["items"].append({
+                                **stapel,
+                                "x": x_pos,
+                                "y": y_pos,
+                                "placed_L": p_l - speling_xy,
+                                "placed_B": p_b - speling_xy,
+                                "gedraaid": gedraaid
+                            })
+                            if is_linker_kant:
+                                cont["x_links"] += p_l
+                            else:
+                                cont["x_rechts"] += p_l
+                            cont["rij_teller"] += 1
+                            cont["totaal_gewicht"] += stapel["gewicht"]
+                            geplaatst = True
+                            break
+                    if geplaatst:
+                        break
+                if geplaatst:
+                    break
+
+
+
+        if not geplaatst:
+            nieuw_cont = nieuwe_container(len(containers) + 1)
+            if is_oplegger:
+                p_l, p_b = langste, kortste
+                y_pos = (cont_spec["B"] - (p_b - speling_xy)) / 2
+                gedraaid = (p_l != L_met_speling)
+                nieuw_cont["items"].append({
+                    **stapel,
+                    "x": 0.0,
+                    "y": y_pos,
+                    "placed_L": p_l - speling_xy,
+                    "placed_B": p_b - speling_xy,
+                    "gedraaid": gedraaid
+                })
+                nieuw_cont["x_links"] = p_l
+                nieuw_cont["x_rechts"] = p_l
+                nieuw_cont["kop_geplaatst"] = 1
+                nieuw_cont["totaal_gewicht"] = stapel["gewicht"]
+                containers.append(nieuw_cont)
+            elif langste + kortste <= cont_spec["B"] and langste <= cont_spec["L"]:
+                p_l, p_b = langste, kortste
+                gedraaid = (p_l != L_met_speling)
+                nieuw_cont["items"].append({
+                    **stapel,
+                    "x": 0.0,
+                    "y": 0.0,
+                    "placed_L": p_l - speling_xy,
+                    "placed_B": p_b - speling_xy,
+                    "gedraaid": gedraaid
+                })
+                nieuw_cont["x_links"] = p_l
+                nieuw_cont["rij_teller"] = 1
+                nieuw_cont["totaal_gewicht"] = stapel["gewicht"]
+                containers.append(nieuw_cont)
+            else:
+                st.error(f"Stapel {stapel['label']} past niet in het om-en-om-patroon!")
+
+    return containers
+
+
+
+def teken_container(cont: dict, cont_spec: dict):
+    fig = go.Figure()
+
+    fig.add_shape(
+        type="rect",
+        x0=0, y0=0, x1=cont_spec["L"], y1=cont_spec["B"],
+        line=dict(color="#1E293B", width=3),
+        fillcolor="#F8FAFC"
+    )
+
+    for item in cont["items"]:
+        x0, y0 = item["x"], item["y"]
+        x1, y1 = x0 + item["placed_L"], y0 + item["placed_B"]
+        kleur = KLEUREN.get(item["onder"]["type"], "#64748B")
+
+        fig.add_shape(
+            type="rect",
+            x0=x0, y0=y0, x1=x1, y1=y1,
+            line=dict(color="#FFFFFF", width=1.5),
+            fillcolor=kleur,
+            opacity=0.88
+        )
+
+        tekst = f"#{item['onder']['pallet_nr']}"
+        if item["boven"]:
+            tekst += f"<br>+#{item['boven']['pallet_nr']}"
+
+        fig.add_annotation(
+            x=(x0 + x1) / 2,
+            y=(y0 + y1) / 2,
+            text=tekst,
+            showarrow=False,
+            font=dict(color="white", size=11, family="Arial Black"),
+        )
+
+        hover_tekst = (
+            f"<b>{item['label']}</b><br>"
+            f"Positie: ({x0:.0f}, {y0:.0f}) cm<br>"
+            f"Afmeting: {item['placed_L']:.0f} x {item['placed_B']:.0f} x {item['H']:.0f} cm<br>"
+            f"Gewicht: {item['gewicht']:.1f} kg<br>"
+            f"Onder: {item['onder']['product']}<br>"
+            + (f"Boven: {item['boven']['product']}" if item["boven"] else "Enkel gestapeld")
+        )
+
+        fig.add_trace(go.Scatter(
+            x=[(x0 + x1) / 2],
+            y=[(y0 + y1) / 2],
+            mode="markers",
+            marker=dict(size=20, opacity=0),
+            hoverinfo="text",
+            hovertext=hover_tekst,
+
+            showlegend=False
+        ))
+
+    fig.update_layout(
+        title=f"Container {cont['nr']} — Bovenaanzicht (Deuren rechts)",
+        xaxis=dict(range=[-20, cont_spec["L"] + 20], title="Lengte (cm)", showgrid=False),
+        yaxis=dict(range=[-20, cont_spec["B"] + 20], title="Breedte (cm)", scaleanchor="x", scaleratio=1, showgrid=False),
+        height=340,
+        margin=dict(l=20, r=20, t=45, b=20),
+        plot_bgcolor="white"
+    )
+    return fig
+
+def maak_excel_export(containers: list, order_nr: str, klant: str) -> bytes:
+    rijen = []
+    for cont in containers:
+        for item in cont["items"]:
+            rijen.append({
+                "Container": f"Container {cont['nr']}",
+                "Positie X (cm)": item["x"],
+                "Positie Y (cm)": item["y"],
+                "Stapel": item["label"],
+                "Pallet Onder": item["onder"]["pallet_nr"],
+                "Product Onder": item["onder"]["product"],
+                "Pallet Boven": item["boven"]["pallet_nr"] if item["boven"] else "-",
+                "Product Boven": item["boven"]["product"] if item["boven"] else "-",
+                "Totale Hoogte (cm)": item["H"],
+                "Totaal Gewicht (kg)": item["gewicht"],
+            })
+    export_df = pd.DataFrame(rijen)
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        export_df.to_excel(writer, index=False, sheet_name="Laadplan")
+    return output.getvalue()
+
+def bereken_asbelading(cont: dict, cont_spec: dict):
+    # Standaard maten 13,6m oplegger (in cm vanaf kopschot)
+    kingpin_x = 160.0   # Kingpin zit ca. 1,60 m achter het kopschot
+    assen_x = 1150.0    # Midden van het tridem-assenstel zit ca. 11,50 m achter het kopschot
+    wielbasis = assen_x - kingpin_x
+
+    totaal_gew = cont["totaal_gewicht"]
+    if totaal_gew <= 0:
+        return 0.0, 0.0, 0.0
+
+    # Bereken het zwaartepunt (Center of Gravity) in de lengterichting
+    moment = sum((item["x"] + item["placed_L"] / 2) * item["gewicht"] for item in cont["items"])
+    zwaartepunt_x = moment / totaal_gew
+
+    # Hefboomwet: verdeling tussen kingpin (voor) en assenstel (achter)
+    druk_achter = totaal_gew * ((zwaartepunt_x - kingpin_x) / wielbasis)
+    druk_voor = totaal_gew - druk_achter
+
+    return zwaartepunt_x, max(0.0, druk_voor), max(0.0, druk_achter)
+
+st.title("📦 Container Laadplanner")
+st.write("Upload een paklijst (Excel) om automatisch de optimale stapeling en containerindeling te berekenen.")
+
+
+with st.sidebar:
+    st.header("⚙️ Instellingen")
+    gekozen_container = st.selectbox("Type Container", list(CONTAINERS.keys()), index=2)
+    cont_spec = CONTAINERS[gekozen_container]
+
+    st.info(
+        f"**Afmetingen:** {cont_spec['L']} x {cont_spec['B']} x {cont_spec['H']} cm\n\n"
+        f"**Max. gewicht:** {cont_spec['max_gewicht']:,} kg"
+    )
+
+    speling_xy = st.number_input("Speling rondom pallets (cm)", min_value=0.0, max_value=20.0, value=2.0, step=0.5)
+    speling_h = st.number_input("Vrije ruimte boven stapel (cm)", min_value=0.0, max_value=30.0, value=5.0, step=1.0)
+    niet_stapelen = st.checkbox("Niet stapelen (alles op vloer plaatsen)", value=False)
+
+
+st.caption(
+    "Het geüploade bestand wordt alleen tijdens deze sessie verwerkt om het laadplan te maken. "
+    "De app bevat zelf geen opslagfunctie voor paklijsten."
+)
+uploaded_file = st.file_uploader(
+    "Upload paklijst (.xlsx, .xls of .ods)",
+    type=sorted(TOEGESTANE_EXTENSIES),
+    help=f"Maximale bestandsgrootte: {MAX_UPLOAD_MB} MB.",
+)
+
+
+if uploaded_file:
+    try:
+        valideer_upload(uploaded_file)
+        order_nr, klant, df_pallets = lees_excel(uploaded_file)
+
+        if df_pallets.empty:
+            st.warning("Geen geldige pallets gevonden in dit Excel-bestand. Controleer of de kolommen kloppen.")
+        else:
+            st.subheader(f"Order: {order_nr} | Klant: {klant}")
+
+            stapels = bouw_stapels(df_pallets, cont_spec["H"], speling_h, niet_stapelen)
+            containers = laad_containers(stapels, cont_spec, speling_xy)
+
+            col1, col2, col3, col4 = st.columns(4)
+            col1.metric("Benodigde Containers", f"{len(containers)}x {gekozen_container}")
+            col2.metric("Totaal Aantal Pallets", len(df_pallets))
+            col3.metric("Aantal Vloerposities (Stapels)", len(stapels))
+            col4.metric("Totaal Gewicht", f"{df_pallets['gewicht'].sum():,.0f} kg")
+
+            excel_bytes = maak_excel_export(containers, order_nr, klant)
+            st.download_button(
+                label="📥 Download Laadplan als Excel",
+                data=excel_bytes,
+                file_name=f"Laadplan_{veilige_bestandsnaam(order_nr)}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            )
+
+            st.divider()
+
+            st.write("**Legenda ladingtypes (onderste pallet):**")
+            leg_cols = st.columns(len(KLEUREN))
+            for idx, (naam, kleur) in enumerate(KLEUREN.items()):
+                leg_cols[idx].markdown(
+                    f"<div style='background-color:{kleur};color:white;padding:6px;border-radius:4px;text-align:center;font-size:12px;'>{naam}</div>",
+                    unsafe_allow_html=True
+                )
+
+            st.divider()
+
+            for cont in containers:
+                benut_pct = (cont["totaal_gewicht"] / cont_spec["max_gewicht"]) * 100
+                st.subheader(f"Container {cont['nr']} — {cont['totaal_gewicht']:,.0f} / {cont_spec['max_gewicht']:,} kg ({benut_pct:.1f}%)")
+                st.progress(min(benut_pct / 100, 1.0))
+
+                fig = teken_container(cont, cont_spec)
+                st.plotly_chart(fig, use_container_width=True)
+
+                if "Vrachtwagen" in gekozen_container:
+                    zp_x, druk_voor, druk_achter = bereken_asbelading(cont, cont_spec)
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("Zwaartepunt (vanaf voor)", f"{zp_x / 100:.2f} m", help="Ideaal tussen 5,50 m en 7,50 m")
+                    c2.metric("Druk Voor (Kingpin)", f"{druk_voor:,.0f} kg", delta="OK" if druk_voor <= 12000 else "Te zwaar (>12t)", delta_color="normal" if druk_voor <= 12000 else "inverse")
+                    c3.metric("Druk Achter (Tridem-as)", f"{druk_achter:,.0f} kg", delta="OK" if druk_achter <= 24000 else "Te zwaar (>24t)", delta_color="normal" if druk_achter <= 24000 else "inverse")
+
+                with st.expander(f"Bekijk paklijst van Container {cont['nr']}"):
+                    tabel_data = [{
+                        "Positie (X, Y)": f"{i['x']:.0f}, {i['y']:.0f} cm",
+                        "Stapel": i["label"],
+                        "Onder": i["onder"]["product"],
+                        "Boven": i["boven"]["product"] if i["boven"] else "-",
+                        "Hoogte (cm)": i["H"],
+                        "Gewicht (kg)": i["gewicht"]
+                    } for i in cont["items"]]
+                    st.dataframe(pd.DataFrame(tabel_data), use_container_width=True)
+
+    except ValueError as e:
+        st.error(str(e))
+    except Exception:
+        st.error(
+            "Het bestand kon niet worden verwerkt. Controleer of de paklijst de verwachte kolommen, "
+            "afmetingen en gewichten bevat."
+        )
+else:
+    st.info("Upload een Excel-bestand om te starten.")
+
